@@ -25,6 +25,12 @@ Access these functions by requiring the Lua module `lua4882`:
 local gpib = require "lua4882"
 ```
 
+## Errors and Threads
+
+Errors reported by the driver are not raised as Lua errors. All functions return an error message, or `nil` if there was no error. It starts with the NI-488.2 error mnemonic, for example `ENEB:Non-existent interface board`. With `EDVR` the error code of the driver follows in parentheses, for example `EDVR:System error (0xE1060071)`. The help of NI-488.2 explains many of these codes under "Troubleshooting EDVR Error Conditions".
+
+Results and errors belong to the thread that called the function. The functions can therefore be used in several threads (Lanes) at the same time.
+
 ## Function Reference
 
 ### ibask()
@@ -215,6 +221,8 @@ Purpose: Read data from a device into a user buffer (device-level only).
 
 Data may be read as contiguous ASCII-string, as table of single ASCII-characters, or as table of raw binary data. Actual number of bytes read may be less than the specified value. This usually happens when the addressed device raises the `END` line during transmission, indicating that no more data is available for transmission.
 
+If the read operation ends with the error `EABO`, usually after a timeout, `ibrd()` returns the data received until then as an additional fourth result, in the same format as `data`: `local data, stat, errmsg, partial = gpib.ibrd(devHandle,16)`. It is empty if nothing was received. With all other errors `partial` is `nil`.
+
 ```lua
 -- Example 1: read 16 bytes from device devHandle as contiguous string
 local data, stat, errmsg = gpib.ibrd(devHandle,16)
@@ -332,7 +340,7 @@ errmsg = "Error code and detailed description"
 
 ### ibwrt()
 
-Purpose: Write data to a device from a user buffer (device-level only).
+Purpose: Write data to a device from a user buffer (device-level only). The data is a Lua string and may contain any bytes, including zeros.
 
 ```lua
 -- Write SCPI reset command to device devHandle

@@ -44,6 +44,8 @@ https://www.ni.com/en/about-ni/legal/software-license-agreement.html
 
 #include <ni4882.h>
 
+#include <stdio.h>
+
 #define TRUE 1
 #define FALSE 0
 #define ASCIISTRING 0
@@ -151,6 +153,40 @@ static const char* errorMnemonic(int err) {
 }
 
 //------------------------------------------------------------------------------
+// State of the last NI-488.2 call in the calling thread
+typedef struct {
+  unsigned int sta;	// status bits
+  unsigned int err;	// error code, valid if bit ERR is set in sta
+  unsigned int cnt;	// number of bytes or, with EDVR, a system error code
+} callState;
+
+static callState getCallState(void) {
+  // Ibsta(), Iberr() and Ibcnt() belong to the whole process, and calls in other
+  // threads (Lanes) change them. Therefore use the copies of the calling thread.
+  // Call this immediately after the NI-488.2 function: everything that allocates
+  // memory in Lua may run a finalizer with other NI-488.2 calls.
+  callState state;
+  state.sta = ThreadIbsta();
+  state.err = ThreadIberr();
+  state.cnt = ThreadIbcnt();
+  return state;
+}
+
+//------------------------------------------------------------------------------
+static void pushErrmsg(lua_State *L, callState state) {
+  // Pushes the error message on stack. With EDVR the count is an error code that
+  // tells the exact reason.
+  if (state.err == EDVR && state.cnt != 0) {
+    char code[11];	// "0x" + 8 digits + '\0'
+    snprintf(code,sizeof(code),"0x%08X",state.cnt);
+    lua_pushfstring(L,"%s (%s)",errorMnemonic((int)state.err),code);
+  }
+  else {
+    lua_pushstring(L,errorMnemonic((int)state.err));
+  }
+}
+
+//------------------------------------------------------------------------------
 static void pushIbsta(lua_State *L, unsigned int status){
   // Pushes content of Ibsta on stack (as table) as return value
   
@@ -215,12 +251,13 @@ static int lua4882_ibask(lua_State *L) {
   int optVal;
   // Call C-function
   unsigned int status = ibask(descr,optCode[givenOptIdx],&optVal);
+  callState result = getCallState();
   // Result and error handling
-  if (Ibsta() & ERR) {
+  if (result.sta & ERR) {
     // failed
     lua_pushnil(L);				// nothing to return
     pushIbsta(L,status);			// IBSTA table
-    lua_pushstring(L,errorMnemonic(Iberr()));	// errmsg
+    pushErrmsg(L,result);			// errmsg
   }
   else {
     // OK
@@ -245,11 +282,12 @@ static int lua4882_ibclr(lua_State *L){
   int descr = (int)luaL_checkinteger(L,1);
   // Call C-function
   unsigned int status = ibclr(descr);
+  callState result = getCallState();
   // Result and error handling
-  if (Ibsta() & ERR) {
+  if (result.sta & ERR) {
     // failed
     pushIbsta(L,status);			// IBSTA table
-    lua_pushstring(L,errorMnemonic(Iberr()));	// errmsg
+    pushErrmsg(L,result);			// errmsg
   }
   else {
     // OK
@@ -287,11 +325,12 @@ static int lua4882_ibconfig(lua_State *L) {
   int optArg = luaL_checkinteger(L,3);
   // Call C-function
   unsigned int status = ibconfig(descr,optCode[givenOptIdx],optArg);
+  callState result = getCallState();
   // Result and error handling
-  if (Ibsta() & ERR) {
+  if (result.sta & ERR) {
     // failed
     pushIbsta(L,status);			// IBSTA table
-    lua_pushstring(L,errorMnemonic(Iberr()));	// errmsg
+    pushErrmsg(L,result);			// errmsg
   }
   else {
     // OK
@@ -320,11 +359,12 @@ static int lua4882_ibdev(lua_State *L) {
   int eos   = (int)luaL_checkinteger(L,6);
   // Call C-function
   int handle = ibdev(descr, pad, sad, tmo, eot, eos);
+  callState result = getCallState();
   // Error handling
-  if (Ibsta() & ERR) {
+  if (result.sta & ERR) {
     // failed
     lua_pushnil(L);		// no handle or descriptor
-    lua_pushstring(L,errorMnemonic(Iberr())); // errmsg
+    pushErrmsg(L,result);	// errmsg
   }
   else {
     // OK
@@ -348,11 +388,12 @@ static int lua4882_ibfind(lua_State *L) {
   const char *udName = luaL_checkstring(L,1);
   // Call C-function
   int handle = ibfind(udName);
+  callState result = getCallState();
   // Error handling
-  if (Ibsta() & ERR) {
+  if (result.sta & ERR) {
     // failed
     lua_pushnil(L);		// no handle or descriptor
-    lua_pushstring(L,errorMnemonic(Iberr())); // errmsg
+    pushErrmsg(L,result);	// errmsg
   }
   else {
     // OK
@@ -377,11 +418,12 @@ static int lua4882_ibonl(lua_State *L) {
   int state = luaL_checkboolean(L,2);
   // Call C-function
   unsigned int status = ibonl(descr,state);
+  callState result = getCallState();
   // Result and error handling
-  if (Ibsta() & ERR) {
+  if (result.sta & ERR) {
     // failed
     pushIbsta(L,status);			// IBSTA table
-    lua_pushstring(L,errorMnemonic(Iberr()));	// errmsg
+    pushErrmsg(L,result);			// errmsg
   }
   else {
     // OK
@@ -391,6 +433,28 @@ static int lua4882_ibonl(lua_State *L) {
   return 2;
 }
   
+//------------------------------------------------------------------------------
+static void pushData(lua_State *L, const char *data, size_t len, int output) {
+  // Pushes received data on stack, as string or as table with 1-based indexing
+  if (output == CHARTABLE || output == BINTABLE) {
+    lua_newtable(L);
+    for (size_t i = 0; i < len; i++) {
+      if (output == BINTABLE) {
+	// binary data, make sure that just the byte is pushed
+	lua_pushinteger(L,((lua_Integer)data[i]) & 0xff);
+      }
+      else {
+	// ASCII character
+	lua_pushlstring(L,&(data[i]),1);
+      }
+      lua_rawseti(L,-2,(lua_Integer)i+1);	// also pops value from stack
+    }
+  }
+  else {
+    lua_pushlstring(L,data,len);
+  }
+}
+
 //------------------------------------------------------------------------------
 static int lua4882_ibrd(lua_State *L) {
   // Read data from a device into a user buffer. Operation terminates normally
@@ -403,6 +467,9 @@ static int lua4882_ibrd(lua_State *L) {
   //               indexing. str="ABc" -> t[1]="A" t[2]="B" t[3]="c"
   // "binTable"  : Return data as separate binary numbers in table with 1-based
   //               indexing. str="ABc" -> t[1]=0x41 t[2]=0x42 t[3]=0x63
+  //
+  // After a timeout the data received until then is the 4th result, in the same
+  // format.
 
   // Check arguments
   int descr, output;
@@ -433,52 +500,33 @@ static int lua4882_ibrd(lua_State *L) {
     return luaL_error(L,"Wrong number of arguments.");
   }
   // Preparations
+  int nResults = 3;
   char *rdBuf = malloc(count*sizeof(char));
   // Call C-function
-  unsigned int status = ibrd(descr, rdBuf, count);	// Actual number of bytes
-  						     	// transferred is returned
-  							// in Ibcnt(), see below.
+  unsigned int status = ibrd(descr, rdBuf, count);
+  callState result = getCallState();	// result.cnt: number of bytes transferred
   // Result and error handling
-  if (Ibsta() & ERR) {
+  if (result.sta & ERR) {
     // failed
     lua_pushnil(L);				// no received data
     pushIbsta(L,status);			// IBSTA table
-    lua_pushstring(L,errorMnemonic(Iberr()));	// errmsg
+    pushErrmsg(L,result);			// errmsg
+    if (result.err == EABO) {
+      // Timeout or device clear: return what has been received until then. With
+      // other errors the count is not reliable (EDVR: system error code).
+      pushData(L,rdBuf,min(result.cnt,count),output);
+      nResults = 4;
+    }
   }
   else {
     // OK
-    if (output == CHARTABLE || output == BINTABLE) {
-      // output data as table
-      lua_newtable(L);
-      int top = lua_gettop(L);
-      // push index/value-pairs on stack
-      for (int i = 0; i < min(Ibcnt(),count); i++) {
-	// push index
-	lua_pushinteger(L,i+1); 		// Lua 1-based indexing
-	// push value...
-	if (output == BINTABLE) {
-	  // ...as binary data table element, make sure that just the byte
-	  // is pushed by masking with 0xff.
-	  lua_pushinteger(L,((lua_Integer)rdBuf[i]) & 0xff);
-	}
-	else {
-	  // ...as ASCII data table element
-	  lua_pushlstring(L,&(rdBuf[i]),1);
-	}
-	// assign table[index] = value
-	lua_settable(L,top); // also pops processed index/value from stack
-      }
-    }
-    else {
-      // output data as string
-      lua_pushlstring(L,rdBuf,min(Ibcnt(),count));// push data as string
-    }
+    pushData(L,rdBuf,min(result.cnt,count),output);
     pushIbsta(L,status);			// IBSTA table
     lua_pushnil(L);				// no errmsg
   }
   // Cleanup
   free(rdBuf);
-  return 3;
+  return nResults;
 }
 
 //------------------------------------------------------------------------------
@@ -499,12 +547,13 @@ static int lua4882_ibrsp(lua_State *L){
   // Call C-function
   char response = 0x0;
   unsigned int status = ibrsp(descr,&response);
+  callState result = getCallState();
   // Result and error handling
-  if (Ibsta() & ERR) {
+  if (result.sta & ERR) {
     // failed
     lua_pushnil(L);				// no response byte
     pushIbsta(L,status);			// IBSTA table
-    lua_pushstring(L,errorMnemonic(Iberr()));	// errmsg
+    pushErrmsg(L,result);			// errmsg
   }
   else {
     // OK
@@ -540,11 +589,12 @@ static int lua4882_ibtrg(lua_State *L){
   int descr = (int)luaL_checkinteger(L,1);
   // Call C-function
   unsigned int status = ibtrg(descr);
+  callState result = getCallState();
   // Result and error handling
-  if (Ibsta() & ERR) {
+  if (result.sta & ERR) {
     // failed
     pushIbsta(L,status);			// IBSTA table
-    lua_pushstring(L,errorMnemonic(Iberr()));	// errmsg
+    pushErrmsg(L,result);			// errmsg
   }
   else {
     // OK
@@ -637,11 +687,12 @@ static int lua4882_ibwait(lua_State *L) {
   }
   // Call C-function
   unsigned int status = ibwait(descr,waitMaskValue);
+  callState result = getCallState();
   // Result and error handling
-  if (Ibsta() & ERR) {
+  if (result.sta & ERR) {
     // failed
     pushIbsta(L,status);			// IBSTA table
-    lua_pushstring(L,errorMnemonic(Iberr()));	// errmsg
+    pushErrmsg(L,result);			// errmsg
   }
   else {
     // OK
@@ -663,19 +714,21 @@ static int lua4882_ibwrt(lua_State *L) {
   }
   // Check arguments
   int descr = (int)luaL_checkinteger(L,1);
-  const char *txData = luaL_checkstring(L,2);
+  size_t txLen;		// binary data may contain zero bytes, no strlen()
+  const char *txData = luaL_checklstring(L,2,&txLen);
   // Call C-function
-  unsigned int status = ibwrt(descr,txData,strlen(txData));
+  unsigned int status = ibwrt(descr,txData,txLen);
+  callState result = getCallState();
   // Result and error handling
-  if (Ibsta() & ERR) {
+  if (result.sta & ERR) {
     // failed
     lua_pushnil(L);				// no number of bytes sent
     pushIbsta(L,status);			// IBSTA table
-    lua_pushstring(L,errorMnemonic(Iberr()));	// errmsg
+    pushErrmsg(L,result);			// errmsg
   }
   else {
     // OK
-    lua_pushinteger(L,(lua_Integer)Ibcnt());	// Number of bytes sent
+    lua_pushinteger(L,(lua_Integer)result.cnt);	// Number of bytes sent
     pushIbsta(L,status);			// IBSTA table
     lua_pushnil(L);				// no errmsg
   }
