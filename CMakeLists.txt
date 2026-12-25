@@ -140,5 +140,22 @@ endif()
 add_subdirectory(src)
 
 # ------------------------------------------------------------------------------
-# Install docs
-install(DIRECTORY doc/ DESTINATION ${INSTALL_DOCDIR})	# "/" omits leading dir
+# Create lua4882.html from README.md and install it
+find_program(PANDOC_EXECUTABLE pandoc DOC "Path to pandoc executable")
+if(NOT PANDOC_EXECUTABLE)
+  message(FATAL_ERROR "Pandoc not found, it is needed to create lua4882.html.")
+endif()
+set(LUA4882_HTML "${CMAKE_CURRENT_BINARY_DIR}/lua4882.html")
+add_custom_command(
+  OUTPUT "${LUA4882_HTML}"
+  COMMAND ${PANDOC_EXECUTABLE} README.md -f gfm -t html5 -s
+  --shift-heading-level-by=-1 --toc --toc-depth=2
+  --embed-resources --css doc/lua4882.css -o "${LUA4882_HTML}"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/README.md"
+  "${CMAKE_CURRENT_SOURCE_DIR}/doc/lua4882.css"
+  WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+  COMMENT "Converting README.md to lua4882.html"
+  VERBATIM
+)
+add_custom_target(lua4882_doc ALL DEPENDS "${LUA4882_HTML}")
+install(FILES "${LUA4882_HTML}" DESTINATION ${INSTALL_DOCDIR} COMPONENT doc)

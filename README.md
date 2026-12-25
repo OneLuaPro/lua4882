@@ -7,17 +7,17 @@ The following commands (mostly traditional NI-488.2 calls; listed in alphabetica
 
 | Function                  | Purpose                                                      |
 | ------------------------- | ------------------------------------------------------------ |
-| [`ibask`](#ibask())       | Return information about software configuration parameters.  |
-| [`ibclr`](#ibclr())       | Clear a specific device.                                     |
-| [`ibconfig`](#ibconfig()) | Change the software configuration input.                     |
-| [`ibdev`](#ibdev())       | Open and initialize a GPIB device handle.                    |
-| [`ibfind`](#ibfind())     | Open and initialize a board or a user-configured device  descriptor. |
-| [`ibonl`](#ibonl())       | Place the device or controller interface online or offline.  |
-| [`ibrd`](#ibrd())         | Read data from a device into a user buffer.                  |
-| [`ibrsp`](#ibrsp())       | Conduct a serial poll.                                       |
-| [`ibtrg`](#ibtrg())       | Trigger selected device.                                     |
-| [`ibwait`](#ibwait())     | Wait for GPIB events.                                        |
-| [`ibwrt`](#ibwrt())       | Write data to a device from a user buffer.                   |
+| [`ibask`](#ibask)         | Return information about software configuration parameters.  |
+| [`ibclr`](#ibclr)         | Clear a specific device.                                     |
+| [`ibconfig`](#ibconfig)   | Change the software configuration input.                     |
+| [`ibdev`](#ibdev)         | Open and initialize a GPIB device handle.                    |
+| [`ibfind`](#ibfind)       | Open and initialize a board or a user-configured device  descriptor. |
+| [`ibonl`](#ibonl)         | Place the device or controller interface online or offline.  |
+| [`ibrd`](#ibrd)           | Read data from a device into a user buffer.                  |
+| [`ibrsp`](#ibrsp)         | Conduct a serial poll.                                       |
+| [`ibtrg`](#ibtrg)         | Trigger selected device.                                     |
+| [`ibwait`](#ibwait)       | Wait for GPIB events.                                        |
+| [`ibwrt`](#ibwrt)         | Write data to a device from a user buffer.                   |
 
 Access these functions by requiring the Lua module `lua4882`:
 
