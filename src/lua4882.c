@@ -52,7 +52,10 @@ https://www.ni.com/en/about-ni/legal/software-license-agreement.html
 #define CHARTABLE   1
 #define BINTABLE    2
 #define NUM_OPTIONS_IBCONFIG	26
-#define LUA4882_VERSION "lua4882 1.2.1"
+#define READ_PORTION 20480	// bytes per call when reading until END
+#define MAX_BLOCK_PREFIX 25	// bytes before the '#' of a data block
+#define MAX_LISTENERS 1024	// more than 31 primary * 31 secondary addresses
+#define LUA4882_VERSION "lua4882 1.3.0"
 
 // Ibconfig() Ibask() options, taken from ni4882.h
 const char optMnemonic[NUM_OPTIONS_IBCONFIG][18] = {
@@ -236,21 +239,24 @@ static int lua4882_ibask(lua_State *L) {
   // Check arguments
   int descr = (int)luaL_checkinteger(L,1);
   const char *givenOptName = luaL_checkstring(L,2);
-  int givenOptIdx = -1;	// init to impossible value
-  for (int i=0; i<NUM_OPTIONS_IBCONFIG; i++) {
+  int option = -1;	// init to impossible value
+  if (strcmp(givenOptName,"IbaSerialNumber") == 0) {
+    // the only option that can be read but not set
+    option = IbaSerialNumber;
+  }
+  for (int i=0; option == -1 && i<NUM_OPTIONS_IBCONFIG; i++) {
     if (strcmp(optMnemonic[i],givenOptName) == 0) {
       // given option name is valid
-      givenOptIdx = i;
-      break;	// done here
+      option = (int)optCode[i];
     }
   }
-  if (givenOptIdx == -1) {
+  if (option == -1) {
     // Given option not found.
     return luaL_error(L,"Unknown Ibask() option name.");
   }
-  int optVal;
+  int optVal = 0;
   // Call C-function
-  unsigned int status = ibask(descr,optCode[givenOptIdx],&optVal);
+  unsigned int status = ibask(descr,option,&optVal);
   callState result = getCallState();
   // Result and error handling
   if (result.sta & ERR) {
@@ -261,7 +267,13 @@ static int lua4882_ibask(lua_State *L) {
   }
   else {
     // OK
-    lua_pushinteger(L,optVal);			// Current option content
+    if (option == IbaSerialNumber) {
+      // All 32 bits belong to the number, it has no sign.
+      lua_pushinteger(L,(lua_Integer)(unsigned int)optVal);
+    }
+    else {
+      lua_pushinteger(L,optVal);		// Current option content
+    }
     pushIbsta(L,status);			// IBSTA table
     lua_pushnil(L);				// no errmsg
   }
@@ -404,6 +416,35 @@ static int lua4882_ibfind(lua_State *L) {
 }
 
 //------------------------------------------------------------------------------
+static int lua4882_ibloc(lua_State *L) {
+  // Go to local: enable the front panel of the device again.
+  // unsigned int ibloc (int ud)
+
+  // Check number of arguments
+  if (lua_gettop(L) != 1) {
+    // bailing out
+    return luaL_error(L,"Wrong number of arguments.");
+  }
+  // Check arguments
+  int descr = (int)luaL_checkinteger(L,1);
+  // Call C-function
+  unsigned int status = ibloc(descr);
+  callState result = getCallState();
+  // Result and error handling
+  if (result.sta & ERR) {
+    // failed
+    pushIbsta(L,status);			// IBSTA table
+    pushErrmsg(L,result);			// errmsg
+  }
+  else {
+    // OK
+    pushIbsta(L,status);			// IBSTA table
+    lua_pushnil(L);				// no errmsg
+  }
+  return 2;
+}
+
+//------------------------------------------------------------------------------
 static int lua4882_ibonl(lua_State *L) {
   // Place the device or interface online or offline.
   // unsigned int ibonl (int ud, int v)
@@ -434,31 +475,79 @@ static int lua4882_ibonl(lua_State *L) {
 }
   
 //------------------------------------------------------------------------------
-static void pushData(lua_State *L, const char *data, size_t len, int output) {
-  // Pushes received data on stack, as string or as table with 1-based indexing
-  if (output == CHARTABLE || output == BINTABLE) {
-    lua_newtable(L);
-    for (size_t i = 0; i < len; i++) {
-      if (output == BINTABLE) {
-	// binary data, make sure that just the byte is pushed
-	lua_pushinteger(L,((lua_Integer)data[i]) & 0xff);
-      }
-      else {
-	// ASCII character
-	lua_pushlstring(L,&(data[i]),1);
-      }
-      lua_rawseti(L,-2,(lua_Integer)i+1);	// also pops value from stack
-    }
+static callState readData(lua_State *L, int descr, int untilEnd, size_t count,
+			  unsigned int *status) {
+  // Reads count bytes or, with untilEnd, everything until the device signals the
+  // end of the message. Pushes the received data on stack as string, with an
+  // error the data received before.
+  callState result;
+  luaL_Buffer buffer;
+  if (untilEnd) {
+    size_t len;
+    luaL_buffinit(L,&buffer);
+    do {
+      char *portion = luaL_prepbuffsize(&buffer,READ_PORTION);
+      *status = ibrd(descr,portion,READ_PORTION);
+      result = getCallState();
+      // With other errors than EABO the count is not reliable (EDVR: system
+      // error code).
+      len = (result.sta & ERR) && result.err != EABO ?
+	0 : min(result.cnt,READ_PORTION);
+      luaL_addsize(&buffer,len);
+      // A portion that is not full is the last one, too: the end was an EOS byte,
+      // which does not set END if option IbcEndBitIsNormal is zero.
+    } while (!(result.sta & (ERR | END)) && len == READ_PORTION);
   }
   else {
-    lua_pushlstring(L,data,len);
+    char *data = luaL_buffinitsize(L,&buffer,count);
+    *status = ibrd(descr,data,count);
+    result = getCallState();
+    if (!(result.sta & ERR) || result.err == EABO) {
+      luaL_addsize(&buffer,min(result.cnt,count));
+    }
   }
+  luaL_pushresult(&buffer);
+  return result;
+}
+
+//------------------------------------------------------------------------------
+static int pushReadError(lua_State *L, callState result, unsigned int status,
+			 int data) {
+  // Pushes the results of a failed read operation. After a timeout or a device
+  // clear (EABO) the data at stack index data is the 4th result.
+  lua_pushnil(L);				// no received data
+  pushIbsta(L,status);				// IBSTA table
+  pushErrmsg(L,result);				// errmsg
+  if (result.err != EABO) return 3;
+  lua_pushvalue(L,data);
+  return 4;
+}
+
+//------------------------------------------------------------------------------
+static void stringToTable(lua_State *L, int output) {
+  // Replaces the string on top of the stack by a table with 1-based indexing
+  size_t len;
+  const char *data = lua_tolstring(L,-1,&len);
+  lua_newtable(L);
+  for (size_t i = 0; i < len; i++) {
+    if (output == BINTABLE) {
+      // binary data, make sure that just the byte is pushed
+      lua_pushinteger(L,((lua_Integer)data[i]) & 0xff);
+    }
+    else {
+      // ASCII character
+      lua_pushlstring(L,&(data[i]),1);
+    }
+    lua_rawseti(L,-2,(lua_Integer)i+1);	// also pops value from stack
+  }
+  lua_remove(L,-2);			// the string
 }
 
 //------------------------------------------------------------------------------
 static int lua4882_ibrd(lua_State *L) {
-  // Read data from a device into a user buffer. Operation terminates normally
-  // when count bytes have been received or END is received.
+  // Read data from a device. Operation terminates normally when count bytes have
+  // been received or END is received. Without count (none or nil) everything is
+  // read until END.
   // unsigned int ibrd (int ud, void *rdbuf, size_t count)
   //
   // Additional option for configuring read data to Lua:
@@ -471,21 +560,20 @@ static int lua4882_ibrd(lua_State *L) {
   // After a timeout the data received until then is the 4th result, in the same
   // format.
 
-  // Check arguments
-  int descr, output;
-  size_t count;
-  const char *txtOption = NULL;
-  if (lua_gettop(L) == 2) {
-    // Two arguments, output as normal ASCII-string.
-    descr = (int)luaL_checkinteger(L,1);
-    count = (size_t)luaL_checkinteger(L,2);
-    output = ASCIISTRING;
+  // Check number of arguments
+  int nArgs = lua_gettop(L);
+  if (nArgs < 1 || nArgs > 3) {
+    // bailing out
+    return luaL_error(L,"Wrong number of arguments.");
   }
-  else if (lua_gettop(L) == 3) {
-    // Three arguments, output dependent on given option
-    descr = (int)luaL_checkinteger(L,1);
-    count = (size_t)luaL_checkinteger(L,2);
-    txtOption = luaL_checkstring(L,3);
+  // Check arguments
+  int descr = (int)luaL_checkinteger(L,1);
+  int untilEnd = lua_isnoneornil(L,2);
+  lua_Integer count = untilEnd ? 0 : luaL_checkinteger(L,2);
+  luaL_argcheck(L,count >= 0,2,"number of bytes must not be negative");
+  int output = ASCIISTRING;
+  if (nArgs == 3) {
+    const char *txtOption = luaL_checkstring(L,3);
     if (strcmp(txtOption,"charTable") == 0) {
       output = CHARTABLE;
     }
@@ -495,38 +583,191 @@ static int lua4882_ibrd(lua_State *L) {
     else {
       return luaL_error(L,"Optional 3rd argument must be either \"charTable\" or \"binTable\".");
     }
-  } else {
-    // bailing out
-    return luaL_error(L,"Wrong number of arguments.");
   }
-  // Preparations
-  int nResults = 3;
-  char *rdBuf = malloc(count*sizeof(char));
   // Call C-function
-  unsigned int status = ibrd(descr, rdBuf, count);
-  callState result = getCallState();	// result.cnt: number of bytes transferred
+  unsigned int status;
+  callState result = readData(L,descr,untilEnd,(size_t)count,&status);
+  if (output != ASCIISTRING) stringToTable(L,output);
+  int data = lua_gettop(L);
   // Result and error handling
   if (result.sta & ERR) {
     // failed
-    lua_pushnil(L);				// no received data
-    pushIbsta(L,status);			// IBSTA table
-    pushErrmsg(L,result);			// errmsg
-    if (result.err == EABO) {
-      // Timeout or device clear: return what has been received until then. With
-      // other errors the count is not reliable (EDVR: system error code).
-      pushData(L,rdBuf,min(result.cnt,count),output);
-      nResults = 4;
+    return pushReadError(L,result,status,data);
+  }
+  // OK
+  lua_pushvalue(L,data);			// received data
+  pushIbsta(L,status);				// IBSTA table
+  lua_pushnil(L);				// no errmsg
+  return 3;
+}
+
+//------------------------------------------------------------------------------
+static const char *findBlock(const char *msg, size_t len, const char **data,
+			     size_t *dataLen) {
+  // Finds the data of an IEEE 488.2 block in a complete message:
+  //   #<n><n digits: length><data>	definite length
+  //   #0<data><newline>		indefinite length, until the end
+  // Returns NULL or an error message.
+  size_t prefix = 0;
+  while (prefix < len && prefix <= MAX_BLOCK_PREFIX && msg[prefix] != '#') {
+    prefix++;
+  }
+  if (prefix >= len || prefix > MAX_BLOCK_PREFIX) {
+    return "No data block: the message has no '#' at its beginning";
+  }
+  const char *pos = msg + prefix + 1;
+  const char *end = msg + len;
+  if (pos == end || *pos < '0' || *pos > '9') {
+    return "No data block: there is no digit after '#'";
+  }
+  int nDigits = *pos++ - '0';
+  if (nDigits == 0) {
+    // indefinite length, the newline at the end does not belong to the data
+    if (end > pos && end[-1] == '\n') end--;
+    *data = pos;
+    *dataLen = (size_t)(end - pos);
+    return NULL;
+  }
+  size_t declared = 0;
+  for (int i = 0; i < nDigits; i++, pos++) {
+    if (pos == end || *pos < '0' || *pos > '9') {
+      return "No data block: the length after '#' is not a number";
+    }
+    declared = declared * 10 + (size_t)(*pos - '0');	// at most 999999999
+  }
+  if ((size_t)(end - pos) < declared) {
+    return "Incomplete data block: fewer bytes received than announced";
+  }
+  *data = pos;
+  *dataLen = declared;
+  // only the end of the line may follow
+  for (pos += declared; pos < end; pos++) {
+    if (*pos != '\n' && *pos != '\r') {
+      return "Unexpected data after the data block";
     }
   }
-  else {
-    // OK
-    pushData(L,rdBuf,min(result.cnt,count),output);
+  return NULL;
+}
+
+//------------------------------------------------------------------------------
+static int lua4882_readBlock(lua_State *L) {
+  // Read a message until END and return the data of the IEEE 488.2 block in it,
+  // without header and newline. If the message is no such block, it is the 4th
+  // result.
+
+  // Check number of arguments
+  if (lua_gettop(L) != 1) {
+    // bailing out
+    return luaL_error(L,"Wrong number of arguments.");
+  }
+  // Check arguments
+  int descr = (int)luaL_checkinteger(L,1);
+  // Call C-function
+  unsigned int status;
+  callState result = readData(L,descr,TRUE,0,&status);
+  int message = lua_gettop(L);
+  // Result and error handling
+  if (result.sta & ERR) {
+    // failed
+    return pushReadError(L,result,status,message);
+  }
+  size_t len, dataLen = 0;
+  const char *data = NULL;
+  const char *msg = lua_tolstring(L,message,&len);
+  const char *errmsg = findBlock(msg,len,&data,&dataLen);
+  if (errmsg != NULL) {
+    lua_pushnil(L);				// no data
     pushIbsta(L,status);			// IBSTA table
+    lua_pushstring(L,errmsg);			// errmsg
+    lua_pushvalue(L,message);			// the message as received
+    return 4;
+  }
+  // OK
+  lua_pushlstring(L,data,dataLen);		// data of the block
+  pushIbsta(L,status);				// IBSTA table
+  lua_pushnil(L);				// no errmsg
+  return 3;
+}
+
+//------------------------------------------------------------------------------
+static int lua4882_sendIfc(lua_State *L) {
+  // Reset the bus with interface clear, the board becomes Controller-In-Charge.
+  // void SendIFC (int boardID)
+
+  // Check number of arguments
+  if (lua_gettop(L) != 1) {
+    // bailing out
+    return luaL_error(L,"Wrong number of arguments.");
+  }
+  // Check arguments
+  int board = (int)luaL_checkinteger(L,1);
+  // Call C-function
+  SendIFC(board);
+  callState result = getCallState();
+  // Result and error handling
+  pushIbsta(L,result.sta);			// IBSTA table
+  if (result.sta & ERR) {
+    pushErrmsg(L,result);			// errmsg
+  }
+  else {
     lua_pushnil(L);				// no errmsg
   }
-  // Cleanup
-  free(rdBuf);
-  return nResults;
+  return 2;
+}
+
+//------------------------------------------------------------------------------
+static int lua4882_findLstn(lua_State *L) {
+  // Find all devices on the bus. Returns a table of {pad=...,sad=...}, which can
+  // be used for ibdev().
+  // void FindLstn (int boardID, const Addr4882_t *padlist, Addr4882_t *resultlist,
+  //                size_t limit)
+
+  // Check number of arguments
+  if (lua_gettop(L) != 1) {
+    // bailing out
+    return luaL_error(L,"Wrong number of arguments.");
+  }
+  // Check arguments
+  int board = (int)luaL_checkinteger(L,1);
+  // Search at all primary addresses except that of the board itself
+  int boardPad = 0;
+  ibask(board,IbaPAD,&boardPad);
+  callState result = getCallState();
+  size_t nFound = 0;
+  Addr4882_t found[MAX_LISTENERS];
+  if (!(result.sta & ERR)) {
+    Addr4882_t padList[32];
+    int n = 0;
+    for (int pad = 0; pad <= 30; pad++) {
+      if (pad != boardPad) padList[n++] = MakeAddr(pad,NO_SAD);
+    }
+    padList[n] = NOADDR;
+    // Call C-function
+    FindLstn(board,padList,found,MAX_LISTENERS);
+    result = getCallState();	// result.cnt: number of addresses found
+    nFound = min(result.cnt,MAX_LISTENERS);
+  }
+  // Result and error handling
+  if (result.sta & ERR) {
+    // failed
+    lua_pushnil(L);				// no devices
+    pushIbsta(L,result.sta);			// IBSTA table
+    pushErrmsg(L,result);			// errmsg
+    return 3;
+  }
+  // OK
+  lua_newtable(L);
+  for (size_t i = 0; i < nFound; i++) {
+    lua_newtable(L);
+    lua_pushinteger(L,GetPAD(found[i]));
+    lua_setfield(L,-2,"pad");
+    lua_pushinteger(L,GetSAD(found[i]));
+    lua_setfield(L,-2,"sad");
+    lua_rawseti(L,-2,(lua_Integer)i+1);
+  }
+  pushIbsta(L,result.sta);			// IBSTA table
+  lua_pushnil(L);				// no errmsg
+  return 3;
 }
 
 //------------------------------------------------------------------------------
@@ -569,6 +810,9 @@ static int lua4882_ibrsp(lua_State *L){
       // assign table[index] = value
       lua_settable(L,top); // also pops processed index/value from stack
     }
+    // the whole byte as number
+    lua_pushinteger(L,(unsigned char)response);
+    lua_setfield(L,top,"value");
     pushIbsta(L,status);			// IBSTA table
     lua_pushnil(L);				// no errmsg
   }
@@ -761,12 +1005,16 @@ static const struct luaL_Reg lua4882_funcs [] = {
   {"ibconfig", lua4882_ibconfig},
   {"ibdev",    lua4882_ibdev},
   {"ibfind",   lua4882_ibfind},
+  {"ibloc",    lua4882_ibloc},
   {"ibonl",    lua4882_ibonl},
   {"ibrd",     lua4882_ibrd},
   {"ibrsp",    lua4882_ibrsp},
   {"ibtrg",    lua4882_ibtrg},
   {"ibwait",   lua4882_ibwait},
   {"ibwrt",    lua4882_ibwrt},
+  {"findLstn", lua4882_findLstn},
+  {"sendIfc",  lua4882_sendIfc},
+  {"readBlock", lua4882_readBlock},
   {NULL, NULL}
 };
 

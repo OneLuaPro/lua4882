@@ -12,12 +12,16 @@ The following commands (mostly traditional NI-488.2 calls; listed in alphabetica
 | [`ibconfig`](#ibconfig)   | Change the software configuration input.                     |
 | [`ibdev`](#ibdev)         | Open and initialize a GPIB device handle.                    |
 | [`ibfind`](#ibfind)       | Open and initialize a board or a user-configured device  descriptor. |
+| [`ibloc`](#ibloc)         | Return a device to local operation at its front panel.       |
 | [`ibonl`](#ibonl)         | Place the device or controller interface online or offline.  |
 | [`ibrd`](#ibrd)           | Read data from a device into a user buffer.                  |
 | [`ibrsp`](#ibrsp)         | Conduct a serial poll.                                       |
 | [`ibtrg`](#ibtrg)         | Trigger selected device.                                     |
 | [`ibwait`](#ibwait)       | Wait for GPIB events.                                        |
 | [`ibwrt`](#ibwrt)         | Write data to a device from a user buffer.                   |
+| [`findLstn`](#findlstn)   | Find the devices on the bus.                                 |
+| [`readBlock`](#readblock) | Read a block of measurement data (IEEE 488.2).               |
+| [`sendIfc`](#sendifc)     | Reset the bus, the board becomes Controller-In-Charge.       |
 
 Access these functions by requiring the Lua module `lua4882`:
 
@@ -27,7 +31,7 @@ local gpib = require "lua4882"
 
 ## Errors and Threads
 
-Errors reported by the driver are not raised as Lua errors. All functions return an error message, or `nil` if there was no error. It starts with the NI-488.2 error mnemonic, for example `ENEB:Non-existent interface board`. With `EDVR` the error code of the driver follows in parentheses, for example `EDVR:System error (0xE1060071)`. The help of NI-488.2 explains many of these codes under "Troubleshooting EDVR Error Conditions".
+Errors reported by the driver are not raised as Lua errors. All functions return an error message, or `nil` if there was no error. An error of the driver starts with the NI-488.2 error mnemonic, for example `ENEB:Non-existent interface board`. With `EDVR` the error code of the driver follows in parentheses, for example `EDVR:System error (0xE1060071)`. The help of NI-488.2 explains many of these codes under "Troubleshooting EDVR Error Conditions".
 
 Results and errors belong to the thread that called the function. The functions can therefore be used in several threads (Lanes) at the same time.
 
@@ -35,7 +39,7 @@ Results and errors belong to the thread that called the function. The functions 
 
 ### ibask()
 
-Purpose: Return information about software configuration parameters on board-level or device-level. This functions is the complement to `ibconfig()`. Valid option identifiers are:
+Purpose: Return information about software configuration parameters on board-level or device-level. This function is the complement to `ibconfig()`. Valid option identifiers are:
 
 ```bash
 "IbcPAD", "IbcSAD", "IbcTMO", "IbcEOT", "IbcPPC", "IbcREADDR", "IbcAUTOPOLL",
@@ -45,7 +49,7 @@ Purpose: Return information about software configuration parameters on board-lev
 "IbcLON", "IbcEOS"
 ```
 
-The detailed documentation on these options is available at:
+`"IbaSerialNumber"` (board-level) can only be read. The detailed documentation on these options is available at:
 
 - Board Configuration Options: https://documentation.help/NI-488.2/func77jn.html
 - Device Configuration Options: https://documentation.help/NI-488.2/func9vcj.html
@@ -56,6 +60,10 @@ local optval, stat, errmsg = gpib.ibask(0,"IbcAUTOPOLL")
 
 -- Example 2: Get timeout setting from device with handle devHandle
 local optval, stat, errmsg = gpib.ibask(devHandle,"IbcTMO")
+
+-- Example 3: Get serial number of controller board interface 0
+--            NI MAX shows it as hexadecimal number: ("%X"):format(optval)
+local optval, stat, errmsg = gpib.ibask(0,"IbaSerialNumber")
 
 -- On success:
 optval = <OPTION_STATUS>	-- actual range of values dependent on option
@@ -142,7 +150,7 @@ errmsg = "Error code and detailed description"
 
 ### ibdev()
 
-Purpose: Open and initialize a GPIB device handle. This command works only on board-level.
+Purpose: Open and initialize a GPIB device handle. The handle is used for all device-level functions.
 
 ```lua
 local boardIndex = 0    -- Commonly used index of bus controller
@@ -196,6 +204,21 @@ handle = nil	-- no device handle
 errmsg = "Error code and detailed description"
 ```
 
+### ibloc()
+
+Purpose: Return a device to local operation, so that it can be operated at its front panel again. The next device-level function puts it back into remote mode.
+
+```lua
+local stat, errmsg = gpib.ibloc(devHandle)
+
+-- On success:
+stat = <STATUS_TABLE>	-- see description for ibclr()
+errmsg = nil	-- no error message
+-- On failure:
+stat = <STATUS_TABLE>	-- see description for ibclr()
+errmsg = "Error code and detailed description"
+```
+
 ### ibonl()
 
 Purpose: Place the device or controller interface online or offline.
@@ -220,6 +243,8 @@ errmsg = "Error code and detailed description"
 Purpose: Read data from a device into a user buffer (device-level only).
 
 Data may be read as contiguous ASCII-string, as table of single ASCII-characters, or as table of raw binary data. Actual number of bytes read may be less than the specified value. This usually happens when the addressed device raises the `END` line during transmission, indicating that no more data is available for transmission.
+
+Without a number of bytes (or with `nil`) `ibrd()` reads until the device signals the end of its message: `local data, stat, errmsg = gpib.ibrd(devHandle)`. This is the best choice if the length of the answer is not known. The data is read in portions of 20480 bytes, and the timeout applies to each portion.
 
 If the read operation ends with the error `EABO`, usually after a timeout, `ibrd()` returns the data received until then as an additional fourth result, in the same format as `data`: `local data, stat, errmsg, partial = gpib.ibrd(devHandle,16)`. It is empty if nothing was received. With all other errors `partial` is `nil`.
 
@@ -288,6 +313,9 @@ else
     -- No service requested by device.
     ...
 end
+
+-- The whole byte as number (0 ... 255)
+print(sprByte.value)
 ```
 
 ### ibtrg()
@@ -355,6 +383,89 @@ errmsg = nil	-- no error message
 bytes = nil
 handle = <STATUS_TABLE>	-- see description for ibclr()
 errmsg = "Error code and detailed description"
+```
+
+### findLstn()
+
+Purpose: Find the devices on the bus of a board. All primary and secondary addresses are tested, except the primary address of the board itself. The board must be Controller-In-Charge, therefore call [`sendIfc()`](#sendifc) before.
+
+```lua
+assert(select(2, gpib.sendIfc(0)) == nil)
+local devices, stat, errmsg = gpib.findLstn(0)	-- board 0
+
+-- On success:
+devices = {{pad=5,sad=0},{pad=9,sad=96}}	-- addresses, sad=0: no secondary address
+stat = <STATUS_TABLE>	-- see description for ibclr()
+errmsg = nil	-- no error message
+-- On failure:
+devices = nil
+stat = <STATUS_TABLE>	-- see description for ibclr()
+errmsg = "Error code and detailed description"
+
+-- Ask all devices for their name
+for _,address in ipairs(devices) do
+    local devHandle = assert(gpib.ibdev(0,address.pad,address.sad,11,1,0))
+    gpib.ibwrt(devHandle,"*IDN?\n")
+    print(address.pad,address.sad,gpib.ibrd(devHandle))
+    gpib.ibonl(devHandle,false)
+end
+```
+
+### readBlock()
+
+Purpose: Read a complete message with a data block according to IEEE 488.2 and return the data in it. Many oscilloscopes and multimeters send measured curves in this format.
+
+- `#42000<data>`: definite length, `4` is the number of digits of the length, `2000` the number of data bytes.
+- `#0<data>`: indefinite length, the data ends with the message.
+
+The header and the newline at the end are removed. Up to 25 characters before the `#` are skipped, for example `CURVE `. The device should mark the end with `EOI`. Do not use an end-of-string character (`eosMode` in `ibdev()`), because it can also be part of the data.
+
+```lua
+gpib.ibwrt(devHandle,"CURVE?\n")
+local data, stat, errmsg, message = gpib.readBlock(devHandle)
+
+-- On success:
+data = "<BINARY_DATA>"	-- string with the data of the block
+stat = <STATUS_TABLE>	-- see description for ibclr()
+errmsg = nil	-- no error message
+-- On failure:
+data = nil
+stat = <STATUS_TABLE>	-- see description for ibclr()
+errmsg = "Error code and detailed description"
+message = "<RECEIVED_DATA>"	-- after EABO, or if the message is no valid block
+
+-- Convert the data into numbers, here 16 bit with the high byte first
+local values = {}
+for i = 1, #data // 2 do
+    values[i] = string.unpack(">i2",data,2 * i - 1)
+end
+```
+
+If the message is not a valid block, `stat.ERR` is `false` and `errmsg` begins with `No data block`, `Incomplete data block` or `Unexpected data`.
+
+### sendIfc()
+
+Purpose: Reset the bus with the signal "interface clear" (board-level). The board becomes Controller-In-Charge and all devices stop talking and listening. The settings of the devices do not change.
+
+```lua
+local stat, errmsg = gpib.sendIfc(0)	-- board 0
+
+-- On success:
+stat = <STATUS_TABLE>	-- see description for ibclr()
+errmsg = nil	-- no error message
+-- On failure:
+stat = <STATUS_TABLE>	-- see description for ibclr()
+errmsg = "Error code and detailed description"
+```
+
+## Tests
+
+The tests need no GPIB interface, a simulated driver replaces that of NI. They are run in the build folder:
+
+```bash
+cmake -DLUA4882_TESTS=ON .
+cmake --build . --config Release
+ctest -C Release --output-on-failure
 ```
 
 ## License

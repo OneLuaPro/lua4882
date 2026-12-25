@@ -140,6 +140,17 @@ endif()
 add_subdirectory(src)
 
 # ------------------------------------------------------------------------------
+# Tests with a simulated driver, they need no GPIB interface:
+#   cmake -DLUA4882_TESTS=ON .
+#   cmake --build .
+#   ctest --output-on-failure
+option(LUA4882_TESTS "Build the tests with a simulated NI-488.2 driver" OFF)
+if(LUA4882_TESTS)
+  enable_testing()
+  add_subdirectory(test)
+endif()
+
+# ------------------------------------------------------------------------------
 # Create lua4882.html from README.md and install it
 find_program(PANDOC_EXECUTABLE pandoc DOC "Path to pandoc executable")
 if(NOT PANDOC_EXECUTABLE)
